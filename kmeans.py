@@ -1,114 +1,99 @@
-"""Алгоритм Ллойда и оценка разбиений. Не зависит от интерфейса."""
+"""Реализует алгоритм Ллойда и сохраняет историю без привязки к интерфейсу и данным."""
 
+# dataclass описывает снимки и результат; Literal ограничивает допустимые фазы.
 from dataclasses import dataclass
 from typing import Literal
 
+# NumPy считает расстояния и средние и создаёт воспроизводимый генератор чисел.
 import numpy as np
-from numpy.typing import NDArray
-from sklearn.metrics import silhouette_score
+from numpy.typing import ArrayLike, NDArray
 
-Point = tuple[float, float]
+Centroids = tuple[tuple[float, ...], ...]
 Phase = Literal['init', 'assign', 'update']
-Points = NDArray[np.float64]
 
 
 @dataclass(frozen=True)
 class KMeansStep:
+    """Неизменяемый снимок одного кадра; в начальном кадре меток ещё нет."""
+
     iteration: int
     phase: Phase
-    centroids: tuple[Point, ...]
+    centroids: Centroids
     labels: tuple[int, ...] | None = None
-    inertia: float | None = None
+    empty_clusters: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
-class KMeansRun:
+class KMeansResult:
+    """История запуска, итоговые метки и центры, признак сходимости."""
+
     steps: tuple[KMeansStep, ...]
+    labels: tuple[int, ...]
+    centroids: Centroids
     converged: bool
 
 
-@dataclass(frozen=True)
-class Evaluation:
-    k: int
-    run: KMeansRun
-    inertia: float
-    silhouette: float | None
+# Сохраняет копию состояния в кортежах, чтобы следующие итерации её не меняли.
+def snapshot(iteration: int, phase: Phase, centroids: NDArray[np.float64],
+             labels: NDArray[np.intp] | None = None,
+             empty_clusters: tuple[int, ...] = ()) -> KMeansStep:
+    saved_centroids = tuple(tuple(row) for row in centroids.tolist())
+    saved_labels = tuple(labels.tolist()) if labels is not None else None
+    return KMeansStep(iteration, phase, saved_centroids, saved_labels, empty_clusters)
 
 
-def squared_distances(points: Points, centroids: Points) -> Points:
-    """Строка — точка, столбец — центроид."""
+# Находит для каждой строки ближайший центроид. Квадрат расстояния сохраняет порядок.
+def assign_clusters(points: NDArray[np.float64], centroids: NDArray[np.float64]) -> NDArray[np.intp]:
     differences = points[:, None, :] - centroids[None, :, :]
-    return (differences ** 2).sum(axis=2)
+    distances_squared = (differences ** 2).sum(axis=2)
+    return distances_squared.argmin(axis=1)
 
 
-def save_step(
-    iteration: int,
-    phase: Phase,
-    points: Points,
-    centroids: Points,
-    labels: NDArray[np.intp] | None = None,
-) -> KMeansStep:
-    centers = tuple((float(x), float(y)) for x, y in centroids)
-    if labels is None:
-        return KMeansStep(iteration, phase, centers)
-    inertia = float(((points - centroids[labels]) ** 2).sum())
-    return KMeansStep(iteration, phase, centers, tuple(labels.tolist()), inertia)
+@dataclass(frozen=True)
+class KMeans:
+    """Объединяет параметры одного запуска k-средних на числовой матрице."""
 
+    k: int
+    seed: int = 42
+    max_iterations: int = 100
 
-def run_kmeans(
-    points: Points, k: int, *, seed: int, max_iterations: int = 100
-) -> KMeansRun:
-    """Сохраняет отдельный снимок для назначения и для пересчёта."""
-    if not 1 <= k <= len(points) or max_iterations < 1:
-        raise ValueError('Нужно 1 ≤ k ≤ число точек и не менее одной итерации.')
+    # Выполняет назначение и пересчёт до неизменных меток или лимита пересчётов.
+    def fit(self, points: ArrayLike) -> KMeansResult:
+        points = np.asarray(points, dtype=float)
+        if points.ndim != 2 or points.shape[1] == 0 or not np.isfinite(points).all():
+            raise ValueError('Нужна двумерная матрица конечных чисел хотя бы с одним признаком.')
+        if not 1 <= self.k <= len(points) or self.max_iterations < 1:
+            raise ValueError('Нужно 1 ≤ k ≤ число объектов и не менее одной итерации.')
 
-    rng = np.random.default_rng(seed)
-    initial_indices = rng.choice(len(points), size=k, replace=False)
-    centroids = points[initial_indices]
-    steps = [save_step(0, 'init', points, centroids)]
-    previous_labels = None
+        # choice выбирает k разных строк из списка уникальных наблюдений.
+        unique_points = np.unique(points, axis=0)
+        if self.k > len(unique_points):
+            raise ValueError('Число кластеров превышает число различных наблюдений.')
+        random = np.random.default_rng(self.seed)
+        centroids = unique_points[random.choice(len(unique_points), self.k, replace=False)]
+        steps = [snapshot(0, 'init', centroids)]
 
-    # После последнего пересчёта ещё раз назначаем точки ближайшим центрам.
-    for iteration in range(1, max_iterations + 2):
-        labels = squared_distances(points, centroids).argmin(axis=1)
-        steps.append(save_step(iteration, 'assign', points, centroids, labels))
+        labels = assign_clusters(points, centroids)
+        steps.append(snapshot(1, 'assign', centroids, labels))
+        converged = False
 
-        if previous_labels is not None and np.array_equal(labels, previous_labels):
-            return KMeansRun(tuple(steps), converged=True)
-        if iteration > max_iterations:
-            break
+        for iteration in range(1, self.max_iterations + 1):
+            empty_clusters = []
+            for cluster in range(self.k):
+                members = points[labels == cluster]
+                if len(members):
+                    centroids[cluster] = members.mean(axis=0)
+                else:
+                    # У пустой группы нет среднего: временно оставляем прежний центр.
+                    empty_clusters.append(cluster)
 
-        new_centroids = centroids.copy()
-        for cluster in range(k):
-            members = points[labels == cluster]
-            if len(members):
-                new_centroids[cluster] = members.mean(axis=0)
-            # В этой учебной реализации пустой кластер сохраняет прежний центр.
-        centroids = new_centroids
-        steps.append(save_step(iteration, 'update', points, centroids, labels))
-        previous_labels = labels
+            steps.append(snapshot(iteration, 'update', centroids, labels, tuple(empty_clusters)))
+            new_labels = assign_clusters(points, centroids)
+            steps.append(snapshot(iteration + 1, 'assign', centroids, new_labels))
+            # array_equal проверяет, не сменил ли хотя бы один объект свой кластер.
+            converged = bool(np.array_equal(new_labels, labels))
+            labels = new_labels
+            if converged:
+                break
 
-    return KMeansRun(tuple(steps), converged=False)
-
-
-def final_inertia(run: KMeansRun) -> float:
-    inertia = run.steps[-1].inertia
-    assert inertia is not None  # Последний шаг всегда содержит назначения.
-    return inertia
-
-
-def evaluate_k(points: Points, k_values: range, *, restarts: int) -> dict[int, Evaluation]:
-    results = {}
-    for k in k_values:
-        runs = (run_kmeans(points, k, seed=seed) for seed in range(restarts))
-        best_run = min(runs, key=final_inertia)
-        labels = best_run.steps[-1].labels
-        assert labels is not None
-        # Силуэт определён только при 2 … n−1 непустых кластерах.
-        silhouette = (
-            float(silhouette_score(points, labels))
-            if 2 <= len(set(labels)) < len(points)
-            else None
-        )
-        results[k] = Evaluation(k, best_run, final_inertia(best_run), silhouette)
-    return results
+        return KMeansResult(tuple(steps), tuple(labels.tolist()), steps[-1].centroids, converged)
